@@ -389,8 +389,24 @@ public:
         int samples = 0;
         double share = -1.0;
         bool calibrated = false;
+        // HY4_DEC_SHARE_CHECK=1 (opt-in, #6848): once calibrated, time whole decode steps at the calibrated share and at
+        // share 0 in the order A B B A (a trend such as the expert cache warming up then cancels out), keep the faster, and
+        // check again every kShareRecheckSteps steps.
+        int chk_arm = -1;           // -1 not started, 0 = calibrated share, 1 = share 0, 2 = decided
+        int chk_steps = 0, chk_round = 0;  // chk_round: the phase (0..3) of A B B A
+        double chk_ms[2] = {0.0, 0.0};
+        int chk_n[2] = {0, 0};
+        bool use_zero = false;
+        uint64_t chk_next_step = 0;
     };
     DecCal dec_cal[2];  // [0]: T == 1, [1]: T >= 2 (bandwidth-calibrated from measured H2D+GEMM vs CPU pool rate)
+    bool dec_share_check = false;      // HY4_DEC_SHARE_CHECK=1
+    double chk_step_t0 = 0.0;          // when the current decode step reached its first MoE layer
+    int chk_step_bkt = -1;
+    int chk_last_ml = 1 << 30;         // the MoE layer of the previous call (a smaller or equal one starts a step)
+    uint64_t chk_step_count = 0;
+    static constexpr int kShareCheckSteps = 12;         // steps per phase of A B B A
+    static constexpr uint64_t kShareRecheckSteps = 512;
     hipEvent_t ev_cal_a = nullptr, ev_cal_b = nullptr, ev_cal_c = nullptr, ev_cal_d = nullptr;
     bool cal_ev_inflight = false;
     int cal_ev_bucket = 0;
@@ -641,6 +657,7 @@ public:
         if (getenv("HY4_PF_CPU_FRAC")) pf_cpu_frac = std::max(0.0, std::min(0.45, atof(getenv("HY4_PF_CPU_FRAC"))));
         else if (pf_bounce && cpu.n_threads() >= 12) pf_cpu_frac = 0.20;
         if (getenv("HY4_DEC_PCIE_SHARE")) dec_pcie_share = std::max(0.0, std::min(1.0, atof(getenv("HY4_DEC_PCIE_SHARE"))));
+        if (getenv("HY4_DEC_SHARE_CHECK") && atoi(getenv("HY4_DEC_SHARE_CHECK")) == 1) dec_share_check = true;
         if (getenv("HY4_DEC_PCIE_MIN_CNT")) dec_pcie_min_cnt = std::max(1, atoi(getenv("HY4_DEC_PCIE_MIN_CNT")));
         pf_stream = true;
         pf_build_groups(true);
@@ -2196,6 +2213,35 @@ public:
         { PS _q(this, "o_norm_post"); hipLaunchKernelGGL(k_add_rms_post, dim3(T), dim3(256), 0, st, F1, (const float*)nullptr, (const float*)tw(pa + ".post_proj_norm.weight"), x, post, c.rms_eps); }
     }
 
+    // HY4_DEC_SHARE_CHECK (#6848): called when a decode step reaches its first MoE layer (the layer index wrapped). The time
+    // between two such calls is a whole step (all layers, the GPU's wait and the sampling), so it compares what the user
+    // sees. A gap over 1 s (a prompt read or an idle server in between) is not counted.
+    void share_check_step(int bk) {
+        const double t = now_s();
+        DecCal& d = dec_cal[bk];
+        if (d.calibrated && chk_step_bkt == bk && chk_step_t0 > 0.0 && d.chk_arm >= 0 && d.chk_arm < 2) {
+            const double ms = (t - chk_step_t0) * 1000.0;
+            if (ms < 1000.0) { d.chk_ms[d.chk_arm] += ms; ++d.chk_n[d.chk_arm]; }
+            if (++d.chk_steps >= kShareCheckSteps) {
+                d.chk_steps = 0;
+                static constexpr int kOrder[4] = {0, 1, 1, 0};   // A B B A
+                d.chk_arm = (++d.chk_round >= 4) ? 2 : kOrder[d.chk_round];
+                if (d.chk_arm == 2) {
+                    const double a = d.chk_n[0] ? d.chk_ms[0] / d.chk_n[0] : 0.0, b = d.chk_n[1] ? d.chk_ms[1] / d.chk_n[1] : 0.0;
+                    d.use_zero = d.chk_n[0] > 0 && d.chk_n[1] > 0 && b < a;
+                    fprintf(stderr, "[hybrid] share check (%s): pcie_share=%.2f %.1f ms/step (%d steps) vs share 0 %.1f ms/step (%d steps) -> %s\n",
+                            bk == 0 ? "T=1" : "T>=2", d.share, a, d.chk_n[0], b, d.chk_n[1], d.use_zero ? "share 0" : "the calibrated share");
+                    d.chk_next_step = chk_step_count + kShareRecheckSteps;
+                }
+            }
+        }
+        ++chk_step_count;
+        if (d.calibrated && d.chk_arm == -1) d.chk_arm = 0;
+        if (d.calibrated && d.chk_arm == 2 && chk_step_count >= d.chk_next_step) {   // check again: the machine's load can change
+            d.chk_arm = 0; d.chk_round = 0; d.chk_steps = 0; d.chk_ms[0] = d.chk_ms[1] = 0.0; d.chk_n[0] = d.chk_n[1] = 0;
+        }
+        chk_step_t0 = t; chk_step_bkt = bk;
+    }
     // Simultaneous PCIe H2D GPU miss-sharing + CPU pool + next-layer L3 prefetch for decode/verify (T <= 8).
     // Splits missed tier-2 experts between GPU (highest token-multiplicity experts streamed over st2 into d_scratch[b]
     // and executed with moe_experts(..., accum=1)) and CPU pool concurrently, then kicks L3 prefetch for layer ml+1.
@@ -2236,6 +2282,10 @@ public:
             } else if (g.experts[gi].tier == 3) {
                 has_cold_miss = true;
             }
+        }
+        if (dec_share_check && dec_pcie_share < 0.0 && T <= 8) {
+            if (ml <= chk_last_ml) share_check_step((T == 1) ? 0 : 1);
+            chk_last_ml = ml;
         }
         // Poll any completed non-blocking PCIe+GPU calibration timing sample from a prior layer
         if (cal_ev_inflight && ev_cal_b && ev_cal_d &&
@@ -2286,8 +2336,12 @@ public:
         const int cal_bkt = (T == 1) ? 0 : 1;
         const double base_share = !pf_bounce ? dec_pcie_auto_pinned[tc] : dec_pcie_auto_bounce[tc];
         double share_frac = 0.0;
+        const DecCal& dck = dec_cal[cal_bkt];
+        const bool chk_zero = dec_share_check && dck.calibrated && (dck.chk_arm == 1 || (dck.chk_arm == 2 && dck.use_zero));
         if (dec_pcie_share >= 0.0) {
             share_frac = dec_pcie_share;
+        } else if (chk_zero) {
+            share_frac = 0.0;  // HY4_DEC_SHARE_CHECK: the share-0 arm, or share 0 measured faster
         } else if (nc <= 8 && !has_cold_miss && pcie_ok) {
             share_frac = 1.0;  // tiny partial spill (<= 8 misses): stream all over async PCIe DMA (< 0.15 ms) -> zero TPS cliff!
         } else {
