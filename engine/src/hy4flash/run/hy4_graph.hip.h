@@ -2333,6 +2333,7 @@ public:
         dec_pcie_cpu_experts += (uint64_t)n_cpu_tier2;
         const bool want_cal = (dec_pcie_share < 0.0) && !vcache_frozen && !dec_cal[cal_bkt].calibrated && !has_cold_miss;
         const double t_cpu_sub = (n_cpu_pairs > 0 && want_cal) ? now_s() : 0.0;
+        const double cpu_wall0 = (n_cpu_pairs > 0 && want_cal) ? cpu.stats().wall_s : 0.0;  // the pool's own clock (#6848)
         if (n_cpu_pairs > 0) {
             cpu.submit(ml, T, hz_p, hidx_p, hw_p, h_use.data(), h_zcpu);
         }
@@ -2450,7 +2451,11 @@ public:
                 const double t_cw1 = now_s();
                 const double wait_ms = (t_cw1 - t_cw0) * 1000.0;
                 const double total_ms = (t_cw1 - t_cpu_sub) * 1000.0;
-                const double cpu_ms = (wait_ms > 0.015) ? total_ms : (0.75 * total_ms);
+                // #6848: time the CPU job by the pool's own clock (job finished - submit). Measured from the main thread, a
+                // pool that finishes before wait() is reached was charged the main thread's own work in between (the PCIe
+                // packing, the table, the launches), which read a fast pool as slow and moved more experts to PCIe.
+                const double pool_ms = (cpu.stats().wall_s - cpu_wall0) * 1000.0;
+                const double cpu_ms = pool_ms > 0.0 ? pool_ms : ((wait_ms > 0.015) ? total_ms : (0.75 * total_ms));
                 dec_cal[cal_bkt].cpu_ms_acc += std::max(0.01, cpu_ms);
                 dec_cal[cal_bkt].cpu_exp_acc += (uint64_t)n_cpu_tier2;
                 ++dec_cal[cal_bkt].samples;
